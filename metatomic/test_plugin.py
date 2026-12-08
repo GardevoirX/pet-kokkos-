@@ -413,10 +413,6 @@ def torch_range(torch, name, n, device):
     return Labels([name], torch.arange(n, dtype=torch.int32, device=device).reshape(-1, 1))
 
 
-def evaluate_device(name, systems, outputs, selected_atoms=None):
-    return evaluate(name, systems, outputs, selected_atoms=selected_atoms, check=False)
-
-
 def device_system(torch, name, atoms, order=None, charge=None, spin=None):
     """`atoms` as a System in CUDA memory, its pairs too (metatensor wants a
     block's labels where its values are); `order` reorders the pairs."""
@@ -484,7 +480,7 @@ def same(device_map, host_map, gradients=("positions", "strain"), atol=1e-10):
 def test_device_matches_host(torch, name, case):
     atoms = golden_atoms(golden(name, case))
     host = evaluate(name, [system_for(name, atoms)], [ENERGY, ATOM_ENERGY])
-    device = evaluate_device(
+    device = evaluate(
         name, [device_system(torch, name, atoms)], [ENERGY, ATOM_ENERGY]
     )
     same(device[0], host[0])
@@ -497,12 +493,12 @@ def test_device_pairs_in_any_order(torch):
     answer, and the same one every time."""
     name = "pet-mad-xs"
     atoms = golden_atoms(golden(name, "disordered"))
-    grouped = evaluate_device(name, [device_system(torch, name, atoms)], [ENERGY])[0]
+    grouped = evaluate(name, [device_system(torch, name, atoms)], [ENERGY])[0]
     rng = np.random.default_rng(3)
     permutation = rng.permutation(10**6)
     shuffle = lambda n: permutation[permutation < n]  # noqa: E731
-    first = evaluate_device(name, [device_system(torch, name, atoms, order=shuffle)], [ENERGY])[0]
-    again = evaluate_device(name, [device_system(torch, name, atoms, order=shuffle)], [ENERGY])[0]
+    first = evaluate(name, [device_system(torch, name, atoms, order=shuffle)], [ENERGY])[0]
+    again = evaluate(name, [device_system(torch, name, atoms, order=shuffle)], [ENERGY])[0]
     same(first, again, atol=0)
     np.testing.assert_allclose(
         as_numpy(first.block().values), as_numpy(grouped.block().values), atol=1e-6
@@ -521,30 +517,22 @@ def test_device_selected_atoms(torch):
     crystal = golden_atoms(golden(name, "disordered"))
     rng = np.random.default_rng(11)
     chosen = np.sort(rng.choice(len(crystal), size=len(crystal) // 2, replace=False))[::-1]
-    selection = Labels(
-        ["system", "atom"], np.column_stack([np.ones_like(chosen), chosen]).astype(np.int32)
-    )
+    selected = torch.tensor(np.column_stack([np.ones_like(chosen), chosen]), dtype=torch.int32)
     host = evaluate(
         name, [system_for(name, molecule), system_for(name, crystal)], [ENERGY, ATOM_ENERGY],
-        selected_atoms=selection,
+        selected_atoms=Labels(["system", "atom"], selected),
     )
-    device = evaluate_device(
+    device = evaluate(
         name,
         [device_system(torch, name, molecule), device_system(torch, name, crystal)],
         [ENERGY, ATOM_ENERGY],
-        selected_atoms=selection,
+        selected_atoms=Labels(["system", "atom"], selected.to(torch.device("cuda"))),
     )
     same(device[0], host[0])
     same(device[1], host[1], gradients=())
 
 
 @needs_cuda
-@pytest.mark.xfail(
-    strict=True,
-    raises=mta.MetatomicError,
-    reason="metatomic wants custom data on the system's device, but validates it "
-    "with labels it makes on the CPU, so device systems can not carry a charge yet",
-)
 def test_device_charge_and_spin(torch):
     name = "pet-omol-s"
     water = ase.Atoms(
@@ -552,7 +540,7 @@ def test_device_charge_and_spin(torch):
     )
     for charge, spin in ((0, 1), (1, 2)):
         host = evaluate(name, [system_for(name, water, charge=charge, spin=spin)], [ENERGY])
-        device = evaluate_device(
+        device = evaluate(
             name, [device_system(torch, name, water, charge=charge, spin=spin)], [ENERGY]
         )
         same(device[0], host[0])
@@ -563,19 +551,10 @@ def test_device_unit_conversion(torch):
     """metatomic scales the outputs in place, on the device."""
     name = "pet-mad-xs"
     atoms = golden_atoms(golden(name, "crystal"))
-    ev = evaluate_device(name, [device_system(torch, name, atoms)], [ENERGY_NO_GRADIENTS])[0]
+    ev = evaluate(name, [device_system(torch, name, atoms)], [ENERGY_NO_GRADIENTS])[0]
     kj = mta.Quantity(name="energy", unit="kJ/mol", sample_kind="system")
-    (energy,) = evaluate_device(name, [device_system(torch, name, atoms)], [kj])
+    (energy,) = evaluate(name, [device_system(torch, name, atoms)], [kj])
     assert on_gpu(energy.block().values)
     assert as_numpy(energy.block().values)[0, 0] == pytest.approx(
         as_numpy(ev.block().values)[0, 0] * 96.48533212, rel=1e-6
     )
-
-
-@needs_cuda
-def test_device_consistency_checks(torch):
-    """metatomic's checks cannot yet look at device outputs. When this starts
-    failing, they can: run the device tests with them."""
-    atoms = golden_atoms(golden("pet-mad-xs", "crystal"))
-    with pytest.raises(mta.MetatomicError, match="on different devices"):
-        evaluate("pet-mad-xs", [device_system(torch, "pet-mad-xs", atoms)], [ENERGY])

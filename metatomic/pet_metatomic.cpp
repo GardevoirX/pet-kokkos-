@@ -378,7 +378,7 @@ class PetModel final : public metatomic::BaseModel {
                  .cutoff(calc_->cutoff())
                  .full_list(true)
                  .strict(false)
-                 .add_requestor("pet-kokkos")
+                 .requested_by({"pet-kokkos"})
                  .build();
   }
 
