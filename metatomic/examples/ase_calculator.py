@@ -71,10 +71,7 @@ class PluginCalculator(Calculator):
         if device not in capabilities.supported_devices:
             raise ValueError(f"the model runs on {capabilities.supported_devices}, not {device}")
         self.device = device
-        (self.pairs,) = self.model.requested_pair_lists()
-        self.inputs = {q.name for q in self.model.requested_inputs()}
         self.charge, self.spin = charge, spin_multiplicity
-        self.neighbors = vesin.NeighborList(cutoff=self.pairs.cutoff, full_list=self.pairs.full_list)
         if device == "cuda":
             import torch
 
@@ -91,32 +88,34 @@ class PluginCalculator(Calculator):
         values = self._array(np.asarray(values, dtype=np.int32).reshape(-1, len(names)), np.int32)
         return Labels(names, values, assume_unique=assume_unique)
 
-    def _system(self, atoms):
+    def _system(self, atoms, requested_outputs, requested_neighbors):
         cell = atoms.cell[:] if atoms.pbc.any() else np.zeros((3, 3))
         system = mta.System(
-            "Angstrom",
             self._array(atoms.numbers, np.int32),
             self._array(atoms.positions, np.float64),
             self._array(cell, np.float64),
             self._array(atoms.pbc, bool),
+            length_unit="Angstrom",
         )
-        i, j, S, D = self.neighbors.compute(atoms.positions, cell, atoms.pbc, "ijSD", copy=False)
-        samples = np.empty((len(i), 5), dtype=np.int32)
-        samples[:, 0], samples[:, 1], samples[:, 2:] = i, j, S
-        pairs = TensorBlock(
-            values=self._array(D.reshape(-1, 3, 1), np.float64),
-            # A neighbour list's pairs are unique: no need for metatensor to check.
-            samples=self._labels(
-                ["first_atom", "second_atom", "cell_shift_a", "cell_shift_b", "cell_shift_c"],
-                samples,
-                assume_unique=True,
-            ),
-            components=[self._labels(["xyz"], [0, 1, 2])],
-            properties=self._labels(["distance"], [0]),
-        )
-        system.add_pairs(self.pairs, pairs)
+        for request, neighbor in requested_neighbors.items():
+            i, j, S, D = neighbor.compute(atoms.positions, cell, atoms.pbc, "ijSD", copy=False)
+            samples = np.empty((len(i), 5), dtype=np.int32)
+            samples[:, 0], samples[:, 1], samples[:, 2:] = i, j, S
+            pairs = TensorBlock(
+                values=self._array(D.reshape(-1, 3, 1), np.float64),
+                # A neighbour list's pairs are unique: no need for metatensor to check.
+                samples=self._labels(
+                    ["first_atom", "second_atom", "cell_shift_a", "cell_shift_b", "cell_shift_c"],
+                    samples,
+                    assume_unique=True,
+                ),
+                components=[self._labels(["xyz"], [0, 1, 2])],
+                properties=self._labels(["distance"], [0]),
+            )
+            system.add_pairs(request, pairs)
+        requested_inputs = {q.name for q in self.model.requested_inputs(requested_outputs)}
         for name, value in (("charge", self.charge), ("spin_multiplicity", self.spin)):
-            if name in self.inputs:
+            if name in requested_inputs:
                 # On the host: metatomic cannot validate custom data on a device yet.
                 block = TensorBlock(
                     values=np.array([[float(value)]]),
@@ -135,9 +134,11 @@ class PluginCalculator(Calculator):
         outputs = [mta.Quantity(name="energy", unit="eV", sample_kind="system", gradients=gradients)]
         if "energies" in properties:
             outputs.append(mta.Quantity(name="energy", unit="eV", sample_kind="atom"))
+        pair_lists = self.model.requested_pair_lists(outputs)
+        neighbors = {request: vesin.NeighborList(cutoff=request.cutoff, full_list=request.full_list) for request in pair_lists}
         # metatomic's consistency checks can not read device outputs yet.
         results = mta.execute_model(
-            self.model, [self._system(atoms)], outputs, check_consistency=self.device == "cpu"
+            self.model, [self._system(atoms, outputs, neighbors)], outputs, check_consistency=self.device == "cpu"
         )
 
         def host(x):
